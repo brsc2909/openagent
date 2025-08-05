@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
-import { open } from 'fs/promises';
-import { createInterface } from 'readline';
+import { open, read } from 'fs/promises';
+import { Buffer } from 'buffer';
 
 // Configuration
 const PIPE_PATH = '/tmp/code_input';
@@ -35,47 +35,66 @@ async function startListening() {
   console.log(`📡 API endpoint: ${API_URL}`);
   console.log('Waiting for input...\n');
 
+  let fileHandle;
+  let buffer = '';
+
   try {
     // Open the named pipe for reading
-    const fileHandle = await open(PIPE_PATH, 'r');
-    const stream = fileHandle.createReadStream();
+    fileHandle = await open(PIPE_PATH, 'r');
+    
+    while (true) {
+      try {
+        // Read data from the pipe
+        const readBuffer = Buffer.alloc(1024);
+        const { bytesRead } = await read(fileHandle.fd, readBuffer, 0, 1024, null);
+        
+        if (bytesRead === 0) {
+          // End of file, pipe was closed
+          console.log('📪 Pipe closed, restarting listener...');
+          await fileHandle.close();
+          setTimeout(startListening, 1000);
+          return;
+        }
 
-    // Create readline interface to handle line-by-line input
-    const rl = createInterface({
-      input: stream,
-      crlfDelay: Infinity
-    });
+        // Convert buffer to string and add to our buffer
+        const chunk = readBuffer.subarray(0, bytesRead).toString('utf8');
+        buffer += chunk;
 
-    // Handle each line of input
-    rl.on('line', async (line) => {
-      if (line.trim()) {
-        console.log(`📥 Received: "${line}"`);
-        await sendToAPI(line);
+        // Process complete lines
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || ''; // Keep the last incomplete line in buffer
+
+        for (const line of lines) {
+          const trimmed = line.trim().replace(/\0/g, ''); // Remove null bytes
+          if (trimmed && trimmed.length > 0) {
+            console.log(`📥 Received: "${trimmed}"`);
+            await sendToAPI(trimmed);
+          }
+        }
+      } catch (readError) {
+        if (readError.code === 'EAGAIN' || readError.code === 'EWOULDBLOCK') {
+          // No data available, continue
+          await new Promise(resolve => setTimeout(resolve, 100));
+          continue;
+        }
+        throw readError;
       }
-    });
-
-    // Handle stream errors
-    stream.on('error', (error) => {
-      console.error(`Stream error: ${error.message}`);
-      fileHandle.close();
-    });
-
-    // Handle when the pipe is closed
-    rl.on('close', () => {
-      console.log('📪 Pipe closed, restarting listener...');
-      fileHandle.close();
-      // Restart after a short delay
-      setTimeout(startListening, 1000);
-    });
+    }
 
   } catch (error) {
+    if (fileHandle) {
+      await fileHandle.close();
+    }
+    
     if (error.code === 'ENOENT') {
       console.error(`✗ Named pipe not found: ${PIPE_PATH}`);
       console.log(`Create it with: mkfifo ${PIPE_PATH}`);
+      process.exit(1);
     } else {
-      console.error(`Failed to start listening: ${error.message}`);
+      console.error(`✗ Failed to read from pipe: ${error.message}`);
+      // Restart after a short delay
+      setTimeout(startListening, 1000);
     }
-    process.exit(1);
   }
 }
 
